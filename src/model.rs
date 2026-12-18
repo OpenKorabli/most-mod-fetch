@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Root of `https://mods.lesta.ru/mk-most-config/most_configuration.xml`.
@@ -64,7 +64,7 @@ pub struct CacheConfigurations {
     pub entries: Vec<CacheVersionEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CacheVersionEntry {
     #[serde(rename = "@Version")]
     pub version: String,
@@ -74,13 +74,13 @@ pub struct CacheVersionEntry {
     pub releases: Option<Releases>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Releases {
     #[serde(rename = "Release", default)]
     pub items: Vec<ReleaseInfo>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ReleaseInfo {
     #[serde(rename = "@Realm")]
     pub realm: Option<String>,
@@ -340,6 +340,118 @@ impl ModCatalog {
         let rel = rel.trim_start_matches('/');
         format!("{}/Shared/{}", base, rel)
     }
+
+    /// Converts a [`ModEntry`] into its machine-readable JSON representation.
+    pub fn to_json_view(&self, entry: &ModEntry, lang: &str) -> ModJsonView {
+        ModJsonView {
+            id: entry.id.clone(),
+            name: entry.display_name(lang).to_string(),
+            category_path: entry.category_path.clone(),
+            is_leaf: entry.is_leaf,
+            own_paths: entry.own_paths.clone(),
+            dependency_paths: entry.dependency_paths.clone(),
+            own_urls: entry
+                .own_paths
+                .iter()
+                .map(|p| self.resolve_file_url(p))
+                .collect(),
+            dependency_urls: entry
+                .dependency_paths
+                .iter()
+                .map(|p| self.resolve_file_url(p))
+                .collect(),
+            patches: entry.patches.clone(),
+            author: entry.author.clone(),
+            url: entry.url.clone(),
+        }
+    }
+}
+
+/// Filter criteria for `list` and `extract-mo`.
+#[derive(Debug, Clone, Default)]
+pub struct ModFilter {
+    /// Keep mods whose `category_path` starts with any of these slash-separated prefixes. Empty = all.
+    pub categories: Vec<String>,
+    /// Exclude mods whose `category_path` starts with any of these slash-separated prefixes.
+    pub exclude_categories: Vec<String>,
+    /// Exclude mods whose `id` matches any entry.
+    pub exclude_ids: Vec<String>,
+    /// Exclude mods whose `own_paths` contain any of these substrings.
+    pub exclude_path_contains: Vec<String>,
+}
+
+impl ModFilter {
+    /// Returns `true` if `entry` satisfies all include and exclude rules.
+    pub fn matches(&self, entry: &ModEntry) -> bool {
+        if !self.categories.is_empty()
+            && !self
+                .categories
+                .iter()
+                .any(|prefix| category_starts_with(&entry.category_path, prefix))
+        {
+            return false;
+        }
+
+        if self
+            .exclude_categories
+            .iter()
+            .any(|prefix| category_starts_with(&entry.category_path, prefix))
+        {
+            return false;
+        }
+
+        if self.exclude_ids.iter().any(|id| id == &entry.id) {
+            return false;
+        }
+
+        if !self.exclude_path_contains.is_empty() {
+            for path in &entry.own_paths {
+                let normalized = path.replace('\\', "/");
+                if self
+                    .exclude_path_contains
+                    .iter()
+                    .any(|sub| normalized.contains(sub.as_str()))
+                {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+}
+
+fn category_starts_with(category_path: &[String], prefix: &str) -> bool {
+    let parts: Vec<&str> = prefix
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return true;
+    }
+    if category_path.len() < parts.len() {
+        return false;
+    }
+    category_path
+        .iter()
+        .zip(parts.iter())
+        .all(|(seg, p)| seg == p)
+}
+
+/// Machine-readable JSON representation of a mod entry (used by `list --json`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ModJsonView {
+    pub id: String,
+    pub name: String,
+    pub category_path: Vec<String>,
+    pub is_leaf: bool,
+    pub own_paths: Vec<String>,
+    pub dependency_paths: Vec<String>,
+    pub own_urls: Vec<String>,
+    pub dependency_urls: Vec<String>,
+    pub patches: Vec<String>,
+    pub author: Option<String>,
+    pub url: Option<String>,
 }
 
 fn collect_mods(

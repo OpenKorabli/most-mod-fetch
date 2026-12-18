@@ -80,6 +80,17 @@ most-mod-fetch --game tanki info HU_DI_AN_Screaming_sun
 # Download a mod and its ancestor dependencies
 most-mod-fetch --game korabli download CHD_BADoBEST_Smart_Horizon --out ./downloads --include-patches
 most-mod-fetch --game tanki download HU_DI_AN_Screaming_sun --out ./downloads
+
+# Machine-readable JSON output with category & ID filters
+most-mod-fetch --game korabli list \
+  --category UI --category Port --category HudLib --category Other \
+  --exclude-category Port/PM_Modified_Ports \
+  --exclude-path-contains OT_Localization \
+  --exclude-id HL_Banner \
+  --json
+
+most-mod-fetch --game korabli versions --json
+most-mod-fetch --game korabli info CHD_BADoBEST_Smart_Horizon --json
 ```
 
 ## How It Works

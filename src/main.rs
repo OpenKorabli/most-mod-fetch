@@ -1,11 +1,21 @@
-use clap::{Parser, Subcommand, ValueEnum};
-use most_mod_fetch::{FetchError, MostGame, MostModClient};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use most_mod_fetch::{FetchError, ModFilter, ModJsonView, MostGame, MostModClient};
+use serde::Serialize;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum GameArg {
     Korabli,
     Tanki,
+}
+
+impl GameArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            GameArg::Korabli => "korabli",
+            GameArg::Tanki => "tanki",
+        }
+    }
 }
 
 impl From<GameArg> for MostGame {
@@ -36,10 +46,44 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Clone, Default)]
+struct FilterArgs {
+    /// Keep mods whose category_path starts with <PREFIX> (repeatable)
+    #[arg(long = "category")]
+    categories: Vec<String>,
+
+    /// Exclude mods whose category_path starts with <PREFIX> (repeatable)
+    #[arg(long = "exclude-category")]
+    exclude_categories: Vec<String>,
+
+    /// Exclude specific mod IDs (repeatable)
+    #[arg(long = "exclude-id")]
+    exclude_ids: Vec<String>,
+
+    /// Exclude mods whose own_paths contain <SUBSTR> (repeatable)
+    #[arg(long = "exclude-path-contains")]
+    exclude_path_contains: Vec<String>,
+}
+
+impl From<FilterArgs> for ModFilter {
+    fn from(f: FilterArgs) -> Self {
+        Self {
+            categories: f.categories,
+            exclude_categories: f.exclude_categories,
+            exclude_ids: f.exclude_ids,
+            exclude_path_contains: f.exclude_path_contains,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List available game versions in the remote .Cache
-    Versions,
+    Versions {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// List or search mods for a game version
     List {
@@ -58,6 +102,13 @@ enum Commands {
         /// Include category/group nodes as well as leaf mods
         #[arg(long)]
         include_groups: bool,
+
+        #[command(flatten)]
+        filter: FilterArgs,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show detailed info and direct download URLs for a mod ID
@@ -72,6 +123,10 @@ enum Commands {
         /// Preferred localization language
         #[arg(long, default_value = "ru-RU")]
         lang: String,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Download a mod (and its ancestor dependencies) to a directory
@@ -93,32 +148,74 @@ enum Commands {
     },
 }
 
+#[derive(Serialize)]
+struct VersionsJson<'a> {
+    cache_url: &'a str,
+    versions: Vec<most_mod_fetch::CacheVersionEntry>,
+}
+
+#[derive(Serialize)]
+struct ListJson<'a> {
+    version: &'a str,
+    cache_url: &'a str,
+    mods: Vec<ModJsonView>,
+}
+
+#[derive(Serialize)]
+struct InfoJson<'a> {
+    version: &'a str,
+    cache_url: &'a str,
+    preview_url: Option<String>,
+    patch_urls: Vec<String>,
+    #[serde(flatten)]
+    entry: ModJsonView,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), FetchError> {
     let cli = Cli::parse();
+    let game_label = if cli.config_url.is_some() {
+        "custom"
+    } else {
+        cli.game.as_str()
+    };
     let client = match cli.config_url {
         Some(url) => MostModClient::with_config_url(url),
         None => MostModClient::for_game(cli.game.into()),
     };
 
     match cli.command {
-        Commands::Versions => {
+        Commands::Versions { json } => {
             let cache_url = client.resolve_cache_url().await?;
-            println!("Cache URL: {}", cache_url);
             let versions = client.fetch_versions(&cache_url).await?;
-            for v in versions {
-                let release = v
-                    .releases
-                    .as_ref()
-                    .and_then(|r| r.items.first())
-                    .and_then(|r| r.date.as_deref())
-                    .unwrap_or("-");
+            if json {
+                let payload = VersionsJson {
+                    cache_url: &cache_url,
+                    versions,
+                };
                 println!(
-                    "  {:<12} transactions={:<5} release={}",
-                    v.version,
-                    v.transactions.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
-                    release
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
                 );
+            } else {
+                println!("Cache URL: {}", cache_url);
+                for v in versions {
+                    let release = v
+                        .releases
+                        .as_ref()
+                        .and_then(|r| r.items.first())
+                        .and_then(|r| r.date.as_deref())
+                        .unwrap_or("-");
+                    println!(
+                        "  {:<12} transactions={:<5} release={}",
+                        v.version,
+                        v.transactions
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        release
+                    );
+                }
             }
         }
         Commands::List {
@@ -126,61 +223,115 @@ async fn main() -> Result<(), FetchError> {
             search,
             lang,
             include_groups,
+            filter,
+            json,
         } => {
             let catalog = client.fetch_catalog(version.as_deref()).await?;
+            let mod_filter: ModFilter = filter.into();
             let mods = catalog.flatten_mods(!include_groups);
             let needle = search.as_deref().map(|s| s.to_lowercase());
 
-            let mut count = 0usize;
-            for m in &mods {
-                let name = m.display_name(&lang);
-                if let Some(ref q) = needle {
-                    let hay_id = m.id.to_lowercase();
-                    let hay_name = name.to_lowercase();
-                    if !hay_id.contains(q) && !hay_name.contains(q) {
-                        continue;
+            let filtered: Vec<_> = mods
+                .into_iter()
+                .filter(|m| mod_filter.matches(m))
+                .filter(|m| {
+                    if let Some(ref q) = needle {
+                        let hay_id = m.id.to_lowercase();
+                        let hay_name = m.display_name(&lang).to_lowercase();
+                        hay_id.contains(q) || hay_name.contains(q)
+                    } else {
+                        true
                     }
-                }
-                let cat = if m.category_path.is_empty() {
-                    "-".to_string()
-                } else {
-                    m.category_path.join(" / ")
+                })
+                .collect();
+
+            if json {
+                let payload = ListJson {
+                    version: &catalog.version,
+                    cache_url: &catalog.cache_url,
+                    mods: filtered
+                        .iter()
+                        .map(|m| catalog.to_json_view(m, &lang))
+                        .collect(),
                 };
                 println!(
-                    "{} | {} | {} | files={}",
-                    m.id,
-                    name,
-                    cat,
-                    m.all_paths().len()
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
                 );
-                count += 1;
+            } else {
+                for m in &filtered {
+                    let name = m.display_name(&lang);
+                    let cat = if m.category_path.is_empty() {
+                        "-".to_string()
+                    } else {
+                        m.category_path.join(" / ")
+                    };
+                    println!(
+                        "{} | {} | {} | files={}",
+                        m.id,
+                        name,
+                        cat,
+                        m.all_paths().len()
+                    );
+                }
+                eprintln!(
+                    "Version: {} | Matched: {} mods",
+                    catalog.version,
+                    filtered.len()
+                );
             }
-            eprintln!("Version: {} | Matched: {} mods", catalog.version, count);
         }
-        Commands::Info { id, version, lang } => {
+        Commands::Info {
+            id,
+            version,
+            lang,
+            json,
+        } => {
             let catalog = client.fetch_catalog(version.as_deref()).await?;
             let entry = catalog
                 .find_mod(&id)
                 .ok_or_else(|| FetchError::ModNotFound(id.clone()))?;
 
-            println!("ID:       {}", entry.id);
-            println!("Name:     {}", entry.display_name(&lang));
-            println!("Version:  {}", catalog.version);
-            println!("Category: {}", entry.category_path.join(" / "));
-            if let Some(author) = &entry.author {
-                println!("Author:   {}", author);
-            }
-            if let Some(preview) = entry.preview_path(&lang) {
-                println!("Preview:  {}", catalog.resolve_preview_url(preview));
-            }
-            println!("Files:");
-            for p in entry.all_paths() {
-                println!("  {} -> {}", p, catalog.resolve_file_url(p));
-            }
-            if !entry.patches.is_empty() {
-                println!("Patches:");
-                for p in &entry.patches {
+            if json {
+                let payload = InfoJson {
+                    version: &catalog.version,
+                    cache_url: &catalog.cache_url,
+                    preview_url: entry
+                        .preview_path(&lang)
+                        .map(|p| catalog.resolve_preview_url(p)),
+                    patch_urls: entry
+                        .patches
+                        .iter()
+                        .map(|p| catalog.resolve_file_url(p))
+                        .collect(),
+                    entry: catalog.to_json_view(&entry, &lang),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                );
+            } else {
+                println!("ID:       {}", entry.id);
+                println!("Name:     {}", entry.display_name(&lang));
+                println!("Version:  {}", catalog.version);
+                println!("Category: {}", entry.category_path.join(" / "));
+                if let Some(author) = &entry.author {
+                    println!("Author:   {}", author);
+                }
+                if let Some(preview) = entry.preview_path(&lang) {
+                    println!("Preview:  {}", catalog.resolve_preview_url(preview));
+                }
+                println!("Files:");
+                for p in entry.all_paths() {
                     println!("  {} -> {}", p, catalog.resolve_file_url(p));
+                }
+                if !entry.patches.is_empty() {
+                    println!("Patches:");
+                    for p in &entry.patches {
+                        println!("  {} -> {}", p, catalog.resolve_file_url(p));
+                    }
                 }
             }
         }

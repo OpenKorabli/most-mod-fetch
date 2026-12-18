@@ -169,6 +169,25 @@ impl MostModClient {
             .await?)
     }
 
+    /// Sends an HTTP `HEAD` request and returns `Content-Length` if provided by the server.
+    pub async fn head_content_length(&self, url: &str) -> Result<Option<u64>> {
+        let resp = self.http.head(url).send().await?.error_for_status()?;
+        Ok(resp.content_length())
+    }
+
+    /// Downloads a remote URL into memory as a `Vec<u8>`.
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let bytes = self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        Ok(bytes.to_vec())
+    }
+
     /// Streams a remote URL to `dest_path`, creating parent directories as needed.
     /// Returns the number of bytes written.
     pub async fn download_to_file(&self, url: &str, dest_path: &Path) -> Result<u64> {

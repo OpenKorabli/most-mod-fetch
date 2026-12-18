@@ -38,5 +38,6 @@ pub use client::{
 };
 pub use error::{FetchError, Result};
 pub use model::{
-    CacheVersionEntry, LocalizationEntry, ModCatalog, ModEntry, MostConfigRoot,
+    CacheVersionEntry, LocalizationEntry, ModCatalog, ModEntry, ModFilter, ModJsonView,
+    MostConfigRoot,
 };
